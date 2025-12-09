@@ -10,7 +10,6 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"time"
 
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/components/tool/utils"
@@ -42,7 +41,7 @@ type AmapWeatherResponse struct {
 		Humidity      string `json:"humidity"`      // 空气湿度（%）
 		Reporttime    string `json:"reporttime"`    // 数据发布时间
 	} `json:"lives"`
-	Forecast []struct { // 预报天气数据（extensions=all时返回）
+	Forecasts []struct { // 预报天气数据（extensions=all时返回）
 		Province   string     `json:"province"`   // 省份名
 		City       string     `json:"city"`       // 城市名
 		Adcode     string     `json:"adcode"`     // 区域编码
@@ -59,7 +58,7 @@ type AmapWeatherResponse struct {
 			Daypower     string `json:"daypower"`     // 白天风力（级）
 			Nightpower   string `json:"nightpower"`   // 夜间风力（级）
 		} `json:"casts"`
-	} `json:"forecast"`
+	} `json:"forecasts"`
 }
 
 func init() {
@@ -80,7 +79,6 @@ func queryWeather(_ context.Context, param AmapWeatherRequestParam) (*AmapWeathe
 		"https://restapi.amap.com/v3/weather/weatherInfo?key=%s&city=%s&extensions=%s&output=%s",
 		amapKey, param.Adcode, param.Extensions, output,
 	)
-
 	resp, err := http.Get(apiURL)
 	if err != nil {
 		errMsg := fmt.Sprintf("高德天气API调用失败：%v", err)
@@ -100,14 +98,9 @@ func queryWeather(_ context.Context, param AmapWeatherRequestParam) (*AmapWeathe
 	}
 
 	// 初始化接收变量（必须为指针）
-
-	// JSON格式解析
 	var weatherResp AmapWeatherResponse
 	// 若请求XML格式，直接返回原始响应
 	if output == "XML" {
-		resultMsg := fmt.Sprintf("天气查询完成（XML格式）\n数据发布时间：%s\n原始响应：\n%s",
-			time.Now().Format("2006-01-02 15:04:05"), string(body))
-		log.Println(resultMsg)
 		// 反序列化
 		err := xml.Unmarshal(body, &weatherResp)
 		if err != nil {
@@ -115,6 +108,7 @@ func queryWeather(_ context.Context, param AmapWeatherRequestParam) (*AmapWeathe
 			return nil, errors.New(errMsg)
 		}
 	} else {
+		// JSON格式解析
 		if err := json.Unmarshal(body, &weatherResp); err != nil {
 			errMsg := fmt.Sprintf("解析JSON响应失败：%v（原始响应：%s）", err, string(body))
 			return nil, errors.New(errMsg)
