@@ -50,7 +50,7 @@ func main() {
 	}
 
 	// 初始化模型
-	var chatModel model.ChatModel
+	var chatModel model.ToolCallingChatModel
 	var err error
 
 	switch defaultModel {
@@ -87,6 +87,11 @@ func main() {
 		tools.QuerySalesToolInfo(),
 	}
 
+	chatModel, err = chatModel.WithTools(toolInfos)
+	if err != nil {
+		panic(err)
+	}
+
 	toolNode, err := compose.NewToolNode(ctx, &compose.ToolsNodeConfig{
 		Tools: []tool.BaseTool{weatherTool, salesTool},
 	})
@@ -97,7 +102,7 @@ func main() {
 	// 修改systemPrompt，添加当前时间信息
 	systemPrompt := `你是一个专业的助手，可以提供天气查询和药品销售数据查询服务。
 	
-	重要时间提示：当前年份是2025年，当前日期是` + time.Now().Format("2006-01-02") + `。
+	重要时间提示：当前年份是` + time.Now().Format("2006") + `年，当前日期是` + time.Now().Format("2006-01-02") + `。
 	
 	对于天气查询：
 	- 帮助客户查询指定城市的天气情况, 如果客户提到了区县名称, 则查询具体区县天气, 如果只提到地市信息, 就查询地市天气, 如果什么位置都没提, 默认查询陕西省西安市天气。
@@ -119,13 +124,17 @@ func main() {
 		return
 	}
 
+	if question == "" {
+		question = "查询刘敏娇近期销售数据并总结"
+	}
+
 	history := []*schema.Message{
 		{Role: schema.System, Content: systemPrompt},
 		{Role: schema.User, Content: question},
 	}
 
 	// 第一次请求：让模型产生 tool_calls
-	resp, err := chatModel.Generate(ctx, history, model.WithTools(toolInfos))
+	resp, err := chatModel.Generate(ctx, history)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -137,12 +146,16 @@ func main() {
 	// 调用工具
 	for _, call := range resp.ToolCalls {
 		fmt.Printf("调用工具: %s, 参数: %s\n", call.Function.Name, call.Function.Arguments)
-		// 明确设置角色为Assistant
-		toolMsg := &schema.Message{
+		// 明确设置角色为Assistant的工具调用消息
+		assistantToolCallMsg := &schema.Message{
 			Role:      schema.Assistant,
 			ToolCalls: []schema.ToolCall{call},
 		}
-		res, err := toolNode.Invoke(ctx, toolMsg)
+		// 1. 先将包含tool_calls的Assistant消息添加到history中
+		history = append(history, assistantToolCallMsg)
+
+		// 调用工具
+		res, err := toolNode.Invoke(ctx, assistantToolCallMsg)
 		if err != nil {
 			log.Printf("工具调用错误: %v", err)
 			// 添加错误信息到历史，便于模型处理
@@ -153,6 +166,7 @@ func main() {
 			continue
 		}
 		log.Printf("工具返回结果: %+v", res) // 打印工具返回
+		// 2. 再将工具响应消息添加到history中
 		history = append(history, res...)
 	}
 
@@ -179,6 +193,7 @@ func main() {
 		trunk, err := output.Recv()
 		if err != nil {
 			if errors.Is(err, io.EOF) {
+				fmt.Println("")
 				log.Println("收到EOF信号，流式响应结束")
 				break
 			}
@@ -225,6 +240,6 @@ func main() {
 			fmt.Print(trunk.ReasoningContent)
 		}
 	}
-
-	log.Println("\n程序正常结束")
+	fmt.Println("")
+	log.Println("程序正常结束")
 }
