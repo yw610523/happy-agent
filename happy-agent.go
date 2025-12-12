@@ -30,7 +30,7 @@ func main() {
 	fmt.Println("=====================================")
 	fmt.Println("欢迎使用 Happy Agent 助手")
 	fmt.Println("=====================================")
-	fmt.Println("我可以为您提供天气查询和药品销售数据查询服务")
+	fmt.Println("我可以为您提供天气查询、药品销售数据查询和电动车路线规划服务")
 	fmt.Println("当前默认定位：陕西省西安市")
 	fmt.Println("支持的模型：ark、deepseek")
 	fmt.Println("请输入您的问题，或输入 'exit' 退出")
@@ -41,6 +41,7 @@ func main() {
 	// 1. 实例化工具
 	weatherTool := tools.NewQueryWeatherTool()
 	salesTool := tools.NewQuerySalesTool()
+	routeTool := tools.NewPlanEbikeRouteTool() // 添加新的路由工具
 
 	// 2. 动态选择模型
 	// 从环境变量获取默认模型，默认使用ark
@@ -85,6 +86,7 @@ func main() {
 	toolInfos := []*schema.ToolInfo{
 		tools.QueryWeatherToolInfo(),
 		tools.QuerySalesToolInfo(),
+		tools.RouteToolInfo(),
 	}
 
 	chatModel, err = chatModel.WithTools(toolInfos)
@@ -93,14 +95,14 @@ func main() {
 	}
 
 	toolNode, err := compose.NewToolNode(ctx, &compose.ToolsNodeConfig{
-		Tools: []tool.BaseTool{weatherTool, salesTool},
+		Tools: []tool.BaseTool{weatherTool, salesTool, routeTool},
 	})
 	if err != nil {
 		panic(err)
 	}
 
-	// 修改systemPrompt，添加当前时间信息
-	systemPrompt := `你是一个专业的助手，可以提供天气查询和药品销售数据查询服务。
+	// 修改systemPrompt，添加当前时间信息和路由工具说明
+	systemPrompt := `你是一个专业的助手，可以提供天气查询、药品销售数据查询和电动车路线规划服务。
 	
 	重要时间提示：当前年份是` + time.Now().Format("2006") + `年，当前日期是` + time.Now().Format("2006-01-02") + `。
 	
@@ -111,7 +113,30 @@ func main() {
 	- 帮助客户查询药品销售明细，支持按城市筛选，按销量排序。
 	- 如果没有指定城市，默认查询西安市的销售数据。
 	- 支持按日期范围过滤销售数据。
-	请根据用户的需求调用相应的工具。`
+	- 销售记录中包含店铺的地理坐标信息（location字段），格式为lon,lat。
+	
+	对于电动车路线规划：
+	- 帮助客户规划电动车骑行路径，计算距离和时间。
+	- 需要用户提供起点坐标和终点坐标，格式为lon,lat。
+	- 可选提供途经点坐标，多个途经点用英文分号分隔。
+	
+	处理复杂请求的流程：
+	1. 首先理解用户的完整需求
+	2. 分解需求为多个步骤，确定需要使用的工具
+	3. 按顺序调用工具：
+	   - 先调用销售数据查询工具获取销售记录
+	   - 从销售记录中提取店铺坐标信息
+	   - 然后调用路线规划工具生成路线
+	4. 综合所有工具的结果，生成最终回答
+	
+	示例请求处理：
+	用户：查询刘敏娇最近3天的销售记录，在记录中找到相近的店铺并规划路径
+	步骤1：调用销售数据查询工具，参数包括sales_rep=["刘敏娇"]，start_date和end_date设置为最近3天
+	步骤2：从销售记录中提取location字段的坐标信息
+	步骤3：调用路线规划工具，使用提取的坐标作为起点、终点或途经点
+	步骤4：综合销售数据和路线规划结果生成回答
+	
+	请根据用户的需求调用相应的工具，确保完整处理用户的所有请求。`
 
 	// 获取用户输入
 	var question string
@@ -125,7 +150,7 @@ func main() {
 	}
 
 	if question == "" {
-		question = "查询刘敏娇近期销售数据并总结"
+		question = "查询刘敏娇12月10日的销售记录，在记录中找到相近的店铺并规划路径"
 	}
 
 	history := []*schema.Message{
@@ -133,59 +158,80 @@ func main() {
 		{Role: schema.User, Content: question},
 	}
 
-	// 第一次请求：让模型产生 tool_calls
-	resp, err := chatModel.Generate(ctx, history)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	if len(resp.ToolCalls) == 0 {
-		log.Fatal("模型未生成工具调用")
-	}
-
-	// 调用工具
-	for _, call := range resp.ToolCalls {
-		fmt.Printf("调用工具: %s, 参数: %s\n", call.Function.Name, call.Function.Arguments)
-		// 明确设置角色为Assistant的工具调用消息
-		assistantToolCallMsg := &schema.Message{
-			Role:      schema.Assistant,
-			ToolCalls: []schema.ToolCall{call},
-		}
-		// 1. 先将包含tool_calls的Assistant消息添加到history中
-		history = append(history, assistantToolCallMsg)
-
-		// 调用工具
-		res, err := toolNode.Invoke(ctx, assistantToolCallMsg)
+	// 工具调用循环
+	for {
+		// 请求模型生成响应（可能包含工具调用或直接回答）
+		resp, err := chatModel.Generate(ctx, history)
 		if err != nil {
-			log.Printf("工具调用错误: %v", err)
-			// 添加错误信息到历史，便于模型处理
-			history = append(history, &schema.Message{
-				Role:    schema.Tool,
-				Content: fmt.Sprintf("工具调用失败: %v", err),
-			})
-			continue
+			log.Fatal(err)
 		}
-		log.Printf("工具返回结果: %+v", res) // 打印工具返回
-		// 2. 再将工具响应消息添加到history中
-		history = append(history, res...)
+
+		// 如果没有工具调用，说明模型准备直接回答用户
+		if len(resp.ToolCalls) == 0 {
+			// 如果有内容，直接作为回答
+			if resp.Content != "" {
+				fmt.Println(resp.Content)
+			}
+			break
+		}
+
+		// 创建完整的Assistant消息
+		assistantMsg := &schema.Message{
+			Role:      schema.Assistant,
+			Content:   resp.Content,
+			ToolCalls: resp.ToolCalls,
+		}
+
+		// 将包含tool_calls的Assistant消息添加到history中
+		history = append(history, assistantMsg)
+
+		// 处理每个工具调用
+		for _, call := range resp.ToolCalls {
+			fmt.Printf("调用工具: %s, 参数: %s\n", call.Function.Name, call.Function.Arguments)
+
+			// 为每个工具调用创建单独的消息
+			singleToolCallMsg := &schema.Message{
+				Role:      schema.Assistant,
+				ToolCalls: []schema.ToolCall{call},
+			}
+
+			// 调用工具
+			res, err := toolNode.Invoke(ctx, singleToolCallMsg)
+			if err != nil {
+				log.Printf("工具调用错误: %v", err)
+				// 添加错误信息到历史，便于模型处理
+				history = append(history, &schema.Message{
+					Role:       schema.Tool,
+					Content:    fmt.Sprintf("工具调用失败: %v", err),
+					ToolCallID: call.ID,
+				})
+				continue
+			}
+			log.Printf("工具返回结果: %+v", res)
+
+			// 处理工具响应消息，确保包含tool_call_id
+			for i, _ := range res {
+				res[i].ToolCallID = call.ID
+			}
+			// 将工具响应消息添加到history中
+			history = append(history, res...)
+		}
 	}
 
-	// 第二次请求前，打印历史消息长度和最后几条消息，用于调试
-	log.Printf("第二次请求前的历史消息长度: %d", len(history))
+	// 最后生成自然语言回答
+	log.Printf("最后请求前的历史消息长度: %d", len(history))
 	if len(history) > 3 {
 		log.Printf("最后3条历史消息: %+v", history[len(history)-3:])
 	}
 
-	// 第二次请求：生成自然语言回答
 	// 添加超时控制，避免无限等待
-	// 增加超时时间到3分钟
 	ctxWithTimeout, cancel := context.WithTimeout(ctx, 3*60*time.Second)
 	defer cancel()
 
-	log.Println("开始第二次请求，生成自然语言回答...")
+	log.Println("开始最后请求，生成自然语言回答...")
 	output, err := chatModel.Stream(ctxWithTimeout, history)
 	if err != nil {
-		log.Fatalf("第二次请求失败: %v", err)
+		log.Fatalf("最后请求失败: %v", err)
 	}
 
 	log.Println("开始接收流式响应...")
@@ -206,9 +252,6 @@ func main() {
 			}
 			log.Fatalf("接收流式响应失败: %v", err)
 		}
-
-		// 只在调试模式下打印完整的响应片段（默认注释掉）
-		// log.Printf("接收到响应片段 #%d: %+v", i, trunk)
 
 		// 简化日志：只打印有内容的字段
 		var logParts []string
@@ -240,6 +283,7 @@ func main() {
 			fmt.Print(trunk.ReasoningContent)
 		}
 	}
-	fmt.Println("")
+
+	log.Println("")
 	log.Println("程序正常结束")
 }
